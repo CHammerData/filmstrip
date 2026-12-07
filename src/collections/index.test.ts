@@ -223,21 +223,72 @@ describe('syncCollection', () => {
     // jf-1 already a member (no add); jf-stale no longer belongs (remove).
     expect(addToCollection).toHaveBeenCalledWith(expect.anything(), 'col-1', []);
     expect(removeFromCollection).toHaveBeenCalledWith(expect.anything(), 'col-1', ['jf-stale']);
-    // Already cached on the Movie row -- no need to re-fetch the whole library.
-    expect(getAllMovieProviderIds).not.toHaveBeenCalled();
   });
 
-  it('reuses a cached jellyfinItemId without re-fetching the library', async () => {
+  it('keeps a cached jellyfinItemId that is still live, without rewriting it', async () => {
     mockPrisma.listMovie.findMany.mockResolvedValue([
       { movie: makeMovie({ jellyfinItemId: 'jf-cached' }) },
+    ]);
+    // Two Jellyfin items for the same film (multiple versions): the cached one stays put.
+    (getAllMovieProviderIds as jest.Mock).mockResolvedValue([
+      { id: 'jf-cached', tmdbId: 100 },
+      { id: 'jf-other-version', tmdbId: 100 },
     ]);
     (findCollectionByName as jest.Mock).mockResolvedValue({ id: 'col-1', name: "Chris's watchlist" });
     (getCollectionItemIds as jest.Mock).mockResolvedValue(['jf-cached']);
 
     await syncCollection(makeList(), "Chris's watchlist");
 
-    expect(getAllMovieProviderIds).not.toHaveBeenCalled();
+    expect(mockPrisma.movie.update).not.toHaveBeenCalled();
     // Membership already matches -- no-op, no add/remove calls.
+    expect(addToCollection).not.toHaveBeenCalled();
+    expect(removeFromCollection).not.toHaveBeenCalled();
+  });
+
+  it('replaces a cached jellyfinItemId that no longer exists (file re-downloaded under a new path)', async () => {
+    mockPrisma.listMovie.findMany.mockResolvedValue([
+      { movie: makeMovie({ id: 1, tmdbId: 100, jellyfinItemId: 'jf-dead' }) },
+      { movie: makeMovie({ id: 2, tmdbId: 200, jellyfinItemId: null }) },
+    ]);
+    (getAllMovieProviderIds as jest.Mock).mockResolvedValue([
+      { id: 'jf-reborn', tmdbId: 100 },
+      { id: 'jf-2', tmdbId: 200 },
+    ]);
+    (findCollectionByName as jest.Mock).mockResolvedValue({ id: 'col-1', name: "Chris's watchlist" });
+    (getCollectionItemIds as jest.Mock).mockResolvedValue([]);
+
+    await syncCollection(makeList(), "Chris's watchlist");
+
+    // The dead id is never sent -- Jellyfin 400s the whole add request over one unknown id,
+    // which used to take the other film's add down with it.
+    expect(addToCollection).toHaveBeenCalledWith(expect.anything(), 'col-1', ['jf-reborn', 'jf-2']);
+    expect(mockPrisma.movie.update).toHaveBeenCalledWith({ where: { id: 1 }, data: { jellyfinItemId: 'jf-reborn' } });
+  });
+
+  it('clears a cached jellyfinItemId when the film is gone from Jellyfin', async () => {
+    mockPrisma.listMovie.findMany.mockResolvedValue([
+      { movie: makeMovie({ id: 1, tmdbId: 100, jellyfinItemId: 'jf-dead' }) },
+    ]);
+    (getAllMovieProviderIds as jest.Mock).mockResolvedValue([{ id: 'jf-unrelated', tmdbId: 999 }]);
+    (findCollectionByName as jest.Mock).mockResolvedValue({ id: 'col-1', name: "Chris's watchlist" });
+    (getCollectionItemIds as jest.Mock).mockResolvedValue([]);
+
+    await syncCollection(makeList(), "Chris's watchlist");
+
+    expect(mockPrisma.movie.update).toHaveBeenCalledWith({ where: { id: 1 }, data: { jellyfinItemId: null } });
+    expect(addToCollection).not.toHaveBeenCalled();
+  });
+
+  it('touches nothing when the Jellyfin library listing fails', async () => {
+    mockPrisma.listMovie.findMany.mockResolvedValue([
+      { movie: makeMovie({ jellyfinItemId: 'jf-cached' }) },
+    ]);
+    (getAllMovieProviderIds as jest.Mock).mockRejectedValue(new Error('network error'));
+
+    await expect(syncCollection(makeList(), "Chris's watchlist")).rejects.toThrow('network error');
+
+    // A failed listing must not read as "every film is gone".
+    expect(mockPrisma.movie.update).not.toHaveBeenCalled();
     expect(addToCollection).not.toHaveBeenCalled();
     expect(removeFromCollection).not.toHaveBeenCalled();
   });

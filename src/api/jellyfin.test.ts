@@ -177,12 +177,20 @@ describe('jellyfin API', () => {
       ]);
     });
 
-    it('returns an empty array on error', async () => {
+    it('asks Jellyfin not to fold collection members into their BoxSet', async () => {
+      mockAxiosInstance.get.mockResolvedValueOnce({ data: { Items: [] } });
+
+      await getAllMovieProviderIds(client);
+
+      expect(mockAxiosInstance.get).toHaveBeenCalledWith('/Items', {
+        params: expect.objectContaining({ CollapseBoxSetItems: false }),
+      });
+    });
+
+    it('throws on error, so a failed listing is never mistaken for an empty library', async () => {
       mockAxiosInstance.get.mockRejectedValueOnce(new Error('network error'));
 
-      const result = await getAllMovieProviderIds(client);
-
-      expect(result).toEqual([]);
+      await expect(getAllMovieProviderIds(client)).rejects.toThrow('network error');
     });
   });
 

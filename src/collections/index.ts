@@ -15,27 +15,34 @@ import {
 } from '../api/jellyfin';
 import logger from '../util/logger';
 
-/** Resolve each movie's Jellyfin item id, caching newly-found ones on Movie.jellyfinItemId so
- *  later runs don't need to re-fetch the whole Jellyfin library. */
+/** Resolve each movie's current Jellyfin item id against the live library, keeping
+ *  Movie.jellyfinItemId in step with it.
+ *
+ *  The cached id is a hint, not a fact. Jellyfin derives an item's id from its file path, so a
+ *  film re-downloaded under a different release name (a manual grab, an upgrade, a re-import) gets
+ *  a new id and the cached one dies. Trusting the cache meant one dead id made Jellyfin reject the
+ *  whole add request with a 400, which failed that list's collection sync on every run from then
+ *  on -- so nothing new was ever added to it either. Costs one library listing per collection
+ *  sync. */
 async function resolveJellyfinItemIds(client: AxiosInstance, movies: Movie[]): Promise<Map<number, string>> {
   const result = new Map<number, string>();
-  const unresolved: Movie[] = [];
-  for (const m of movies) {
-    if (m.jellyfinItemId) result.set(m.tmdbId, m.jellyfinItemId);
-    else unresolved.push(m);
-  }
-  if (unresolved.length === 0) return result;
+  if (movies.length === 0) return result;
 
   const all = await getAllMovieProviderIds(client);
+  const liveIds = new Set(all.map((i) => i.id));
   const byTmdb = new Map(all.filter((i) => i.tmdbId !== null).map((i) => [i.tmdbId as number, i.id]));
 
   // Sequential: SQLite is single-writer, so a Promise.all fan-out of these caching writes can
   // contend for the write lock on a large collection (see scheduler's upsert loop).
-  for (const m of unresolved) {
-    const itemId = byTmdb.get(m.tmdbId);
-    if (!itemId) continue;
-    result.set(m.tmdbId, itemId);
-    await prisma.movie.update({ where: { id: m.id }, data: { jellyfinItemId: itemId } });
+  for (const m of movies) {
+    // A still-live cached id wins over the TMDB lookup, so a film with several Jellyfin items
+    // (multiple versions) doesn't flip between them from run to run.
+    const itemId =
+      m.jellyfinItemId && liveIds.has(m.jellyfinItemId) ? m.jellyfinItemId : byTmdb.get(m.tmdbId) ?? null;
+    if (itemId) result.set(m.tmdbId, itemId);
+    if (itemId !== m.jellyfinItemId) {
+      await prisma.movie.update({ where: { id: m.id }, data: { jellyfinItemId: itemId } });
+    }
   }
 
   return result;

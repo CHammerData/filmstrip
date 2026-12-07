@@ -158,23 +158,27 @@ export async function getWatchedTmdbIds(client: AxiosInstance, jellyfinUserId: s
 }
 
 /** Every movie in the Jellyfin library, mapped to its TMDB id (null if unmatched). Used to
- *  resolve a film's Jellyfin item id for collection membership. */
+ *  resolve a film's Jellyfin item id for collection membership.
+ *
+ *  `CollapseBoxSetItems: false` is load-bearing: without it Jellyfin folds every movie that
+ *  already belongs to a collection into its BoxSet and leaves it out of this listing (observed on
+ *  12.1: 163 of 469 movies returned), so a film already in one collection could never be resolved
+ *  for a second one.
+ *
+ *  Throws on failure rather than returning []: syncCollection treats this listing as the truth
+ *  about which item ids still exist, so an empty answer from a failed request would read as "the
+ *  whole library is gone" and empty every collection. */
 export async function getAllMovieProviderIds(
   client: AxiosInstance
 ): Promise<{ id: string; tmdbId: number | null }[]> {
-  try {
-    const response = await client.get('/Items', {
-      params: { IncludeItemTypes: 'Movie', Recursive: true, Fields: 'ProviderIds' },
-    });
-    const items: JellyfinItem[] = response.data?.Items ?? [];
-    return items.map((i) => ({
-      id: i.Id,
-      tmdbId: i.ProviderIds?.Tmdb ? parseInt(i.ProviderIds.Tmdb) : null,
-    }));
-  } catch (error: any) {
-    logger.error(`Error listing Jellyfin movies: ${error?.message ?? error}`);
-    return [];
-  }
+  const response = await client.get('/Items', {
+    params: { IncludeItemTypes: 'Movie', Recursive: true, Fields: 'ProviderIds', CollapseBoxSetItems: false },
+  });
+  const items: JellyfinItem[] = response.data?.Items ?? [];
+  return items.map((i) => ({
+    id: i.Id,
+    tmdbId: i.ProviderIds?.Tmdb ? parseInt(i.ProviderIds.Tmdb) : null,
+  }));
 }
 
 /** Find an existing collection (BoxSet) by exact name, or null. Only used to adopt a collection

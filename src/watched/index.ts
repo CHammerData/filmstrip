@@ -82,6 +82,89 @@ export async function getDiaryWatchedDates(userId: number): Promise<Map<number, 
 }
 
 /**
+ * Everyone whose watched state a list consults (DESIGN.md §12): the owner, then every member whose
+ * user is still enabled. A disabled user's watched cache is never refreshed again, so counting them
+ * would freeze the list -- nothing could ever be "watched by everyone" -- hence they are left out
+ * until re-enabled. Read from the DB on every call, never from a pre-loaded list object, so no
+ * caller can forget an include and end up consulting the owner alone (which would delete *more*).
+ */
+export async function getListWatcherIds(list: { id: number; userId: number }): Promise<number[]> {
+  const members = await prisma.listMember.findMany({
+    where: { listId: list.id, user: { enabled: true } },
+    select: { userId: true },
+  });
+  return [...new Set([list.userId, ...members.map((m) => m.userId)])];
+}
+
+/** Every film this user is known to have watched, from the WatchedFilm cache -- presence only, any
+ *  source. Empty for a user whose cache has never been refreshed. */
+export async function getCachedWatchedTmdbIds(userId: number): Promise<Set<number>> {
+  const rows = await prisma.watchedFilm.findMany({ where: { userId }, select: { tmdbId: true } });
+  return new Set(rows.map((r) => r.tmdbId));
+}
+
+/**
+ * What `unwatchedOnly` subtracts for a list (DESIGN.md §7, §12): the films the owner *and every
+ * member* has already seen. With no members this is exactly the owner's set, fetched the way it
+ * always was (`getOwnerWatchedTmdbIds`, a live scrape). Members are read from the WatchedFilm cache
+ * instead -- one more live profile scrape per member per sync is the request pattern Letterboxd
+ * blocks. A member with an empty cache has seen "nothing", so nothing is skipped: the list
+ * downloads more, never less.
+ */
+export async function getListWatchedTmdbIds(
+  list: { id: number; userId: number; user: User },
+  settings: Settings
+): Promise<Set<number>> {
+  const watcherIds = await getListWatcherIds(list);
+  let watched = await getOwnerWatchedTmdbIds(list.user, settings);
+  for (const userId of watcherIds) {
+    if (userId === list.userId) continue;
+    if (watched.size === 0) break;
+    const theirs = await getCachedWatchedTmdbIds(userId);
+    watched = new Set([...watched].filter((tmdbId) => theirs.has(tmdbId)));
+  }
+  return watched;
+}
+
+/**
+ * What `removeOnWatch` reads for a list (DESIGN.md §7, §12). A film is in the map when **everyone
+ * on the list has seen it** -- at any time, by any source (diary, watched tick, Jellyfin) -- and at
+ * least one of them has a dated diary entry for it. The value is the *latest* of those dates.
+ *
+ * `reconcileWatched` then requires that date to be on or after the day the list started tracking
+ * the film, which with "latest" reads as: *somebody* logged a watch since the list tracked it.
+ * Together: one fresh watch triggers the drop, and nobody is left who hasn't seen the film. A
+ * member is treated as if the list were `unwatchedOnly` for them -- a film they had already seen
+ * before joining releases, a film they haven't seen holds.
+ *
+ * With no members this is the owner's diary map unchanged (everyone = the owner, whose diary
+ * entries are by definition films they've seen).
+ */
+export async function getListDiaryWatchedDates(list: { id: number; userId: number }): Promise<Map<number, Date>> {
+  const watcherIds = await getListWatcherIds(list);
+  if (watcherIds.length === 1) return getDiaryWatchedDates(watcherIds[0]);
+
+  // Latest dated diary watch per film, across everyone.
+  const latest = new Map<number, Date>();
+  for (const userId of watcherIds) {
+    for (const [tmdbId, watchedAt] of await getDiaryWatchedDates(userId)) {
+      const current = latest.get(tmdbId);
+      if (!current || watchedAt > current) latest.set(tmdbId, watchedAt);
+    }
+  }
+
+  // ...kept only where every one of them has seen the film at all.
+  for (const userId of watcherIds) {
+    if (latest.size === 0) break;
+    const seen = await getCachedWatchedTmdbIds(userId);
+    for (const tmdbId of [...latest.keys()]) {
+      if (!seen.has(tmdbId)) latest.delete(tmdbId);
+    }
+  }
+  return latest;
+}
+
+/**
  * Refresh one user's cached watched-state (DESIGN.md §7): diary (dated) + aggregate watched-films
  * (presence only) + Jellyfin playback (presence only), upserted into WatchedFilm. A diary date
  * always wins over a presence-only record for the same film -- it's the only reliable "when," and

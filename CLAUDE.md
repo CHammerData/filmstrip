@@ -63,7 +63,9 @@ per-film watched cache — `watchedAt`/`source`, only `letterboxd_diary` rows ca
 DESIGN.md §7), `DeletionRequest` (the approval-queue row a removal candidate sits in until approved
 or kept; `reason` ∈ `left_list | watched | list_deleted | list_deactivated | manual_reopen`),
 `MovieEvent` (append-only per-film history log, DESIGN.md §4 — every claim gained/dropped is
-logged, with why).
+logged, with why), `ListMember` (another user who has joined a list they don't own — DESIGN.md §12;
+`List.shareable` is the owner's switch that allows joining. The owner is `List.user` and never has
+a `ListMember` row).
 
 Module layout:
 - **`src/scraper/`** — reused from upstream. `fetchMoviesFromUrl(url, take?, strategy?, http?)`
@@ -113,7 +115,14 @@ Module layout:
   isolation succeeds reliably; Jellyfin is a different host, so it still runs concurrently with
   them. `getDiaryWatchedDates(userId)` reads the cache back as a `tmdbId -> watchedAt` map
   (`letterboxd_diary` rows only) — what `removeOnWatch` reads (DESIGN.md §7). Any source
-  missing/failing degrades to empty, never throws.
+  missing/failing degrades to empty, never throws. **List-wide views (DESIGN.md §12):** a list
+  consults its owner *and every enabled member* (`getListWatcherIds`, always a fresh DB query —
+  never read watchers off a pre-loaded `list.members`, forgetting the include would silently fall
+  back to the owner alone and delete more). `getListWatchedTmdbIds(list, settings)` is what
+  `unwatchedOnly` uses (owner's live set ∩ each member's cached set) and
+  `getListDiaryWatchedDates(list)` is what `removeOnWatch` uses (films *everyone* has seen by any
+  source, at the *latest* diary date any of them logged — so one fresh watch triggers and an
+  unseen film holds; a member's pre-join watch releases, like `unwatchedOnly`). Call these, not the per-user functions, anywhere a *list* decision is made.
 - **`src/collections/index.ts`** — `syncCollection(list, collectionName)`: resolves each of the
   list's current films to a Jellyfin item id (cached on `Movie.jellyfinItemId` after the first
   lookup), then creates or diffs membership of the BoxSet. Tracks the collection by
@@ -143,7 +152,9 @@ Module layout:
   `syncDue`, and `startScheduler`. `forceReconcileWatched(userId)` is the manual "check watched now"
   path (Users page): forces that user's `refreshWatchedState` immediately (bypassing
   `watchedRefreshIntervalMin`'s due-check), then runs `reconcileWatched` against every enabled
-  `removeOnWatch` list they own, without waiting for each list's own next sync.
+  `removeOnWatch` list they own *or are a member of* (each against that list's own combined dates),
+  without waiting for each list's own next sync. Lists are loaded with `LIST_SYNC_INCLUDE`
+  (`src/db/config.ts`) so `resolveListConfig` can append members' Radarr tags.
 - **`src/reconcile/index.ts`** — the keeper-rule (DESIGN.md §4-§6), built around one shared
   predicate: `hasClaim(movieId)`/`hasOrdinaryClaim(movieId)` (the latter excludes `removeOnWatch`
   lists — only used for cancelling a `watched` request). `reconcileList(list, currentTmdbIds)` flips
@@ -215,7 +226,13 @@ Module layout:
   (`getSoleOwnerUserId`, `src/reconcile/index.ts`) is that user; an admin sees/resolves everything,
   unfiltered. `lists.ts` rejects `permanence` combined with `unwatchedOnly`/`removeOnWatch` on both
   create and update (effective values = patch merged over the existing row / schema defaults), and
-  calls `handleListDisabled` after a `PATCH` flips `enabled` true→false. Routers are thin — validate
+  calls `handleListDisabled` after a `PATCH` flips `enabled` true→false. `POST /:id/members` joins a
+  list (self, only if `shareable`; an admin may pass `{userId}` for anyone, on any list; the owner
+  can't be a member → 400; duplicate → 409), then calls `handleMemberJoined` (reconcile: withdraws
+  this list's pending `watched` deletion requests for films the list's watchers — newcomer included
+  — have no longer all seen; the response carries the count as `deletionsCancelled`), and `DELETE /:id/members/:userId` leaves/removes (self,
+  the list's owner, or an admin), then calls `reconcileListWatched` if the list is an enabled
+  `removeOnWatch` one. List reads include `members` (with each member's `user`). Routers are thin — validate
   with zod, then call prisma or the existing scheduler/reconcile/auth functions. Everything under
   `/api` needs a session except `/api/health` and `POST /api/auth/login`; settings/users/global-sync
   are admin-only (deletions is ownership-scoped instead, per above). Prisma P2002/P2025 → 409/404.
@@ -226,8 +243,12 @@ Module layout:
   `src/auth.tsx` (auth context calling `/api/auth/*`), `src/movieState.tsx` (shared `STATE_META`/
   `StateBadge`, so Movies and MovieHistory always agree on state labels/colors),
   `src/listFields.tsx` (shared per-list settings form; `permanence`/`unwatchedOnly`/`removeOnWatch`
-  are mutually-exclusive checkboxes — picking one disables+clears the others), `src/pages/*` (Login,
-  Lists, Movies, MovieHistory, Users, Deletions, SyncHistory, Settings). Users has a per-row "Check
+  are mutually-exclusive checkboxes — picking one disables+clears the others; "Others can join" is
+  `shareable`), `src/pages/*` (Login,
+  Lists, Movies, MovieHistory, Users, Deletions, SyncHistory, Settings). Lists shows each list's
+  members under its owner, a Join button on someone else's shareable list (any list, for an admin),
+  Leave for a member, a per-member "remove" link for the owner/admin, and for an admin a "+ add
+  member…" picker under each list's members (everyone who isn't already on it). Users has a per-row "Check
   watched" button (`POST /users/:id/refresh-watched`) disabled when the user has neither a Letterboxd
   username nor a Jellyfin id linked (nothing to check yet). Movies and MovieHistory both
   show a film's current claiming lists and, when `state === 'kept'` with zero claims, an admin-only

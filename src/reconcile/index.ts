@@ -9,7 +9,7 @@ import {
   deleteMovie,
 } from '../api/radarr';
 import { createJellyfinClient, deleteCollection } from '../api/jellyfin';
-import { getDiaryWatchedDates } from '../watched';
+import { getListDiaryWatchedDates } from '../watched';
 import { transitionMovie, logMovieEvent } from '../movieState';
 import logger from '../util/logger';
 
@@ -197,7 +197,14 @@ async function cancelStaleDeletionRequests(movieId: number): Promise<void> {
     if (stillHolds) toCancel.push(req.id);
   }
   if (toCancel.length === 0) return;
+  await cancelDeletionRequests(movieId, toCancel, 'confirmed still claimed');
+}
 
+/** Withdraw pending DeletionRequests for one film: re-monitor it in Radarr (evaluateForDeletion
+ *  unmonitored it when the request was raised), delete the requests, and move the film back to
+ *  `added` with a `deletion_queue_cancelled` event saying why. Never throws on a Radarr failure. */
+async function cancelDeletionRequests(movieId: number, requestIds: number[], detail: string): Promise<void> {
+  const toCancel = requestIds;
   const movie = await prisma.movie.findUnique({ where: { id: movieId } });
   if (movie?.radarrMovieId) {
     try {
@@ -217,13 +224,19 @@ async function cancelStaleDeletionRequests(movieId: number): Promise<void> {
     if (movie && movie.state === 'deletion_queued') {
       await transitionMovie(tx, movieId, 'added', {
         type: 'deletion_queue_cancelled',
-        detail: 'confirmed still claimed',
+        detail,
       });
     }
   });
   logger.info(
-    `Cancelled ${toCancel.length} stale deletion request(s) for movie id=${movieId} -- claim reinstated.`
+    `Cancelled ${toCancel.length} stale deletion request(s) for movie id=${movieId} -- ${detail}.`
   );
+}
+
+/** Midnight UTC of the day a timestamp falls on -- see reconcileWatched for why watch dates are
+ *  compared against the *day* a list first saw a film, not the instant. */
+function utcDayStart(d: Date): number {
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
 }
 
 // A single scrape that would drop more than half of a list's currently-tracked films (and at
@@ -335,6 +348,14 @@ export async function reconcileList(list: ListWithUser, currentTmdbIds: Set<numb
  * Logs a `watch_dropped` history event for every film this list drops on watch, regardless of
  * whether the aggregate keeper-rule ends up queuing it (DESIGN.md §5).
  *
+ * `diaryWatchedDates` is the *list's* view, built by `getListDiaryWatchedDates` (src/watched): for a
+ * list with members it only contains films the owner and every member has seen (any source, any
+ * date), at the latest diary date any of them logged -- so the date test below reads "someone
+ * logged a watch since this list tracked it" (DESIGN.md §12). This function is unaware of members
+ * on purpose.
+ *
+ * `reconcileListWatched(list)` is the same thing for a caller that hasn't got the map to hand.
+ *
  * The diary only carries a calendar day (midnight UTC, see `DiaryScraper`), while firstSeenAt is a
  * real timestamp -- comparing them directly made a same-day watch (added and diary-logged the same
  * day, the common case for a film that gets watched right after it downloads) almost always read as
@@ -359,12 +380,7 @@ export async function reconcileWatched(list: ListWithUser, diaryWatchedDates: Ma
 
     const watchedAt = diaryWatchedDates.get(lm.movie.tmdbId);
     if (!watchedAt) continue;
-    const firstSeenDay = Date.UTC(
-      lm.firstSeenAt.getUTCFullYear(),
-      lm.firstSeenAt.getUTCMonth(),
-      lm.firstSeenAt.getUTCDate()
-    );
-    if (watchedAt.getTime() < firstSeenDay) continue;
+    if (watchedAt.getTime() < utcDayStart(lm.firstSeenAt)) continue;
     if (await hasOrdinaryClaim(lm.movieId)) continue;
 
     try {
@@ -384,7 +400,7 @@ export async function reconcileWatched(list: ListWithUser, diaryWatchedDates: Ma
           logMovieEvent(tx, lm.movieId, {
             type: 'watch_dropped',
             listId: list.id,
-            detail: `owner watched this film; list "${list.label}" (removeOnWatch) drops its claim`,
+            detail: `watched by everyone on list "${list.label}" (removeOnWatch); the list drops its claim`,
           })
         );
       }
@@ -397,6 +413,68 @@ export async function reconcileWatched(list: ListWithUser, diaryWatchedDates: Ma
       logger.error(`Reconcile (watched): failed evaluating movie id=${lm.movieId}: ${e?.message ?? e}`);
     }
   }
+}
+
+/** `reconcileWatched` against the list's own current combined diary view. Used when who counts
+ *  changes outside a sync -- a member leaving can be what makes "everyone has watched it" true. */
+export async function reconcileListWatched(list: ListWithUser): Promise<void> {
+  await reconcileWatched(list, await getListDiaryWatchedDates(list));
+}
+
+/**
+ * Someone just joined this list (DESIGN.md §12). A `watched` request this list raised rested on
+ * "everyone on the list has watched it" -- which the newcomer may have just made false. Withdraw
+ * every pending `watched` request triggered by this list that no longer passes the test
+ * reconcileWatched applies before queuing, re-run with the new member counted -- in practice, the
+ * films the newcomer has never seen. Requests for films they have seen (at any time, by any
+ * source) stay in the queue. Returns how many films were taken back out of the queue.
+ *
+ * Only this list's own requests are touched. If another removeOnWatch list also claims the film
+ * and all of *its* watchers have seen it, that list re-queues the film at its next sync -- two
+ * removeOnWatch lists have never protected a film from each other (`hasOrdinaryClaim`).
+ */
+export async function handleMemberJoined(
+  list: { id: number; userId: number; label: string; enabled: boolean; removeOnWatch: boolean },
+  memberName: string
+): Promise<number> {
+  if (!list.enabled || !list.removeOnWatch) return 0;
+
+  const pending = await prisma.deletionRequest.findMany({
+    where: { status: 'pending', reason: 'watched', triggeredByListId: list.id },
+    select: { id: true, movieId: true, movie: { select: { tmdbId: true } } },
+  });
+  if (pending.length === 0) return 0;
+
+  const diaryWatchedDates = await getListDiaryWatchedDates(list);
+  const claims = await prisma.listMovie.findMany({
+    where: { listId: list.id, movieId: { in: pending.map((p) => p.movieId) } },
+    select: { movieId: true, firstSeenAt: true },
+  });
+  const firstSeenByMovie = new Map(claims.map((c) => [c.movieId, c.firstSeenAt]));
+
+  const staleByMovie = new Map<number, number[]>();
+  for (const req of pending) {
+    const firstSeenAt = firstSeenByMovie.get(req.movieId);
+    if (!firstSeenAt) continue; // no membership row to judge against -- leave it for a human
+    const watchedAt = diaryWatchedDates.get(req.movie.tmdbId);
+    if (watchedAt && watchedAt.getTime() >= utcDayStart(firstSeenAt)) continue; // still watched by all
+    staleByMovie.set(req.movieId, [...(staleByMovie.get(req.movieId) ?? []), req.id]);
+  }
+
+  let cancelled = 0;
+  for (const [movieId, requestIds] of staleByMovie) {
+    try {
+      await cancelDeletionRequests(
+        movieId,
+        requestIds,
+        `${memberName} joined list "${list.label}" and has not watched this film`
+      );
+      cancelled++;
+    } catch (e: any) {
+      logger.error(`Member joined: failed to cancel deletion for movie id=${movieId}: ${e?.message ?? e}`);
+    }
+  }
+  return cancelled;
 }
 
 /** Delete a deleted list's mirrored Jellyfin collection, if it had one (DESIGN.md §8) -- otherwise
@@ -702,7 +780,7 @@ export async function convertToManaged(movieId: number): Promise<{ queued: boole
       if (checkedListIds.has(lm.list.id)) continue;
       checkedListIds.add(lm.list.id);
       try {
-        const diaryWatchedDates = await getDiaryWatchedDates(lm.list.userId);
+        const diaryWatchedDates = await getListDiaryWatchedDates(lm.list);
         await reconcileWatched(lm.list, diaryWatchedDates);
       } catch (e: any) {
         logger.error(

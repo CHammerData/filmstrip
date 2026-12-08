@@ -1,10 +1,16 @@
-import { List, Settings, User } from '@prisma/client';
+import { List, ListMember, Settings, User } from '@prisma/client';
 
 /** Tag applied to every movie this tool adds, regardless of user/list. */
 export const GLOBAL_TAG = 'letterboxd';
 
-/** A List joined with its owning User (what the scheduler loads per sync). */
-export type ListWithUser = List & { user: User };
+/** A List joined with its owning User (what the scheduler loads per sync). `members` is optional:
+ *  the sync paths include it so members' Radarr tags are applied (DESIGN.md §12); a caller that
+ *  doesn't only loses those tags. Whose *watched state* counts is never read from here -- see
+ *  `getListWatcherIds` in src/watched. */
+export type ListWithUser = List & { user: User; members?: (ListMember & { user: User })[] };
+
+/** The prisma `include` that loads a list the way a sync needs it. */
+export const LIST_SYNC_INCLUDE = { user: true, members: { include: { user: true } } } as const;
 
 /**
  * The fully-resolved settings for syncing one list: per-list overrides merged
@@ -74,8 +80,10 @@ export function resolveListConfig(list: ListWithUser, settings: Settings): Effec
     );
   }
 
-  // user tag + global tag + per-list extras, deduped, order-preserving.
-  const tags = [...new Set([list.user.tag, GLOBAL_TAG, ...parseExtraTags(list.extraTags)])];
+  // owner tag + global tag + per-list extras + each enabled member's tag, deduped,
+  // order-preserving. Member tags go last so a list with no members assembles exactly as before.
+  const memberTags = (list.members ?? []).filter((m) => m.user.enabled).map((m) => m.user.tag);
+  const tags = [...new Set([list.user.tag, GLOBAL_TAG, ...parseExtraTags(list.extraTags), ...memberTags])];
 
   const strategy =
     list.takeStrategy === 'oldest' || list.takeStrategy === 'newest'

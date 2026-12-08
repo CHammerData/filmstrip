@@ -94,6 +94,7 @@ function makeList(overrides: Partial<List> = {}): ListWithUser {
     removeOnWatch: false,
     makeCollection: true,
     collectionNameOverride: null,
+    shareable: false,
     jellyfinCollectionId: null,
     lastSyncedAt: null,
     createdAt: now,

@@ -59,6 +59,7 @@ function makeList(overrides: Partial<List> = {}, user: User = makeUser()): ListW
     removeOnWatch: false,
     makeCollection: false,
     collectionNameOverride: null,
+    shareable: false,
     jellyfinCollectionId: null,
     lastSyncedAt: null,
     createdAt: now,
@@ -145,5 +146,18 @@ describe('resolveListConfig', () => {
     expect(config.unwatchedOnly).toBe(true);
     expect(config.removeOnWatch).toBe(true);
     expect(config.makeCollection).toBe(true);
+  });
+
+  // DESIGN.md §12
+  it("adds each enabled member's tag after the list's own tags", () => {
+    const list = {
+      ...makeList({ extraTags: '4k' }),
+      members: [
+        { id: 1, listId: 10, userId: 2, createdAt: now, user: makeUser({ id: 2, name: 'Sam', tag: 'sam' }) },
+        { id: 2, listId: 10, userId: 3, createdAt: now, user: makeUser({ id: 3, name: 'Old', tag: 'old', enabled: false }) },
+      ],
+    };
+
+    expect(resolveListConfig(list, makeSettings()).tags).toEqual(['chris', 'letterboxd', '4k', 'sam']);
   });
 });

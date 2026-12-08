@@ -29,8 +29,8 @@ jest.mock('../reconcile', () => ({
 }));
 jest.mock('../watched', () => ({
   __esModule: true,
-  getOwnerWatchedTmdbIds: jest.fn(),
-  getDiaryWatchedDates: jest.fn(),
+  getListWatchedTmdbIds: jest.fn(),
+  getListDiaryWatchedDates: jest.fn(),
   refreshWatchedState: jest.fn(),
 }));
 jest.mock('../collections', () => ({ __esModule: true, syncCollection: jest.fn() }));
@@ -45,7 +45,7 @@ import { syncList, forceReconcileWatched } from './index';
 import { fetchMoviesFromUrl } from '../scraper';
 import { upsertMovies } from '../api/radarr';
 import { reconcileList, reconcileWatched, applyPermanenceClaims } from '../reconcile';
-import { getOwnerWatchedTmdbIds, getDiaryWatchedDates, refreshWatchedState } from '../watched';
+import { getListWatchedTmdbIds, getListDiaryWatchedDates, refreshWatchedState } from '../watched';
 import { syncCollection } from '../collections';
 import { ListWithUser } from '../db/config';
 
@@ -103,6 +103,7 @@ function makeList(overrides: Partial<List> = {}): ListWithUser {
     removeOnWatch: false,
     makeCollection: false,
     collectionNameOverride: null,
+    shareable: false,
     jellyfinCollectionId: null,
     lastSyncedAt: null,
     createdAt: now,
@@ -139,8 +140,8 @@ describe('syncList', () => {
     (reconcileList as jest.Mock).mockResolvedValue(undefined);
     (reconcileWatched as jest.Mock).mockResolvedValue(undefined);
     (applyPermanenceClaims as jest.Mock).mockResolvedValue(undefined);
-    (getOwnerWatchedTmdbIds as jest.Mock).mockResolvedValue(new Set());
-    (getDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map());
+    (getListWatchedTmdbIds as jest.Mock).mockResolvedValue(new Set());
+    (getListDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map());
     (syncCollection as jest.Mock).mockResolvedValue(undefined);
   });
 
@@ -233,13 +234,13 @@ describe('syncList', () => {
 
     await syncList(makeList());
 
-    expect(getOwnerWatchedTmdbIds).not.toHaveBeenCalled();
-    expect(getDiaryWatchedDates).not.toHaveBeenCalled();
+    expect(getListWatchedTmdbIds).not.toHaveBeenCalled();
+    expect(getListDiaryWatchedDates).not.toHaveBeenCalled();
   });
 
   it('unwatchedOnly excludes already-watched movies from the add pipeline but not from reconcile', async () => {
     (fetchMoviesFromUrl as jest.Mock).mockResolvedValue([movieA, movieB]);
-    (getOwnerWatchedTmdbIds as jest.Mock).mockResolvedValue(new Set([1])); // movieA already watched
+    (getListWatchedTmdbIds as jest.Mock).mockResolvedValue(new Set([1])); // movieA already watched
     (upsertMovies as jest.Mock).mockResolvedValue({
       added: 1,
       skipped: 0,
@@ -259,7 +260,7 @@ describe('syncList', () => {
   it('removeOnWatch fetches diary watch dates and passes them to reconcileWatched', async () => {
     (fetchMoviesFromUrl as jest.Mock).mockResolvedValue([movieA]);
     const diaryDates = new Map([[1, new Date('2026-02-01')]]);
-    (getDiaryWatchedDates as jest.Mock).mockResolvedValue(diaryDates);
+    (getListDiaryWatchedDates as jest.Mock).mockResolvedValue(diaryDates);
     (upsertMovies as jest.Mock).mockResolvedValue({
       added: 0,
       skipped: 1,
@@ -269,7 +270,7 @@ describe('syncList', () => {
 
     await syncList(makeList({ removeOnWatch: true }));
 
-    expect(getDiaryWatchedDates).toHaveBeenCalledWith(1);
+    expect(getListDiaryWatchedDates).toHaveBeenCalledWith(expect.objectContaining({ id: 10 }));
     expect(reconcileWatched).toHaveBeenCalledWith(expect.objectContaining({ id: 10 }), diaryDates);
   });
 
@@ -285,7 +286,7 @@ describe('syncList', () => {
     await syncList(makeList());
 
     expect(reconcileWatched).not.toHaveBeenCalled();
-    expect(getDiaryWatchedDates).not.toHaveBeenCalled();
+    expect(getListDiaryWatchedDates).not.toHaveBeenCalled();
   });
 
   it('applies permanence claims when the list is permanence, after reconcile', async () => {
@@ -504,7 +505,7 @@ describe('forceReconcileWatched', () => {
     mockPrisma.list.findMany.mockResolvedValue([]);
     mockPrisma.watchedFilm.count.mockResolvedValue(0);
     (refreshWatchedState as jest.Mock).mockResolvedValue(undefined);
-    (getDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map());
+    (getListDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map());
     (reconcileWatched as jest.Mock).mockResolvedValue(undefined);
   });
 
@@ -527,19 +528,38 @@ describe('forceReconcileWatched', () => {
     const listB = makeList({ id: 11, removeOnWatch: true });
     mockPrisma.list.findMany.mockResolvedValue([listA, listB]);
     const diaryDates = new Map([[100, new Date('2026-01-01T00:00:00Z')]]);
-    (getDiaryWatchedDates as jest.Mock).mockResolvedValue(diaryDates);
+    (getListDiaryWatchedDates as jest.Mock).mockResolvedValue(diaryDates);
     mockPrisma.watchedFilm.count.mockResolvedValue(7);
 
     const result = await forceReconcileWatched(1);
 
     expect(refreshWatchedState).toHaveBeenCalledWith(user, settings);
     expect(mockPrisma.list.findMany).toHaveBeenCalledWith({
-      where: { userId: 1, enabled: true, removeOnWatch: true },
+      where: {
+        enabled: true,
+        removeOnWatch: true,
+        OR: [{ userId: 1 }, { members: { some: { userId: 1 } } }],
+      },
       include: { user: true },
     });
     expect(reconcileWatched).toHaveBeenCalledWith(listA, diaryDates);
     expect(reconcileWatched).toHaveBeenCalledWith(listB, diaryDates);
     expect(result).toEqual({ userId: 1, filmsKnownWatched: 7, listsReconciled: [10, 11] });
+  });
+
+  it("reconciles each list against that list's own combined dates, not the user's alone", async () => {
+    // List 11 is someone else's list this user has joined; its combined view differs.
+    const listA = makeList({ id: 10, removeOnWatch: true });
+    const listB = makeList({ id: 11, removeOnWatch: true });
+    mockPrisma.list.findMany.mockResolvedValue([listA, listB]);
+    const datesA = new Map([[100, new Date('2026-01-01T00:00:00Z')]]);
+    const datesB = new Map<number, Date>();
+    (getListDiaryWatchedDates as jest.Mock).mockImplementation(async (l: any) => (l.id === 10 ? datesA : datesB));
+
+    await forceReconcileWatched(1);
+
+    expect(reconcileWatched).toHaveBeenCalledWith(listA, datesA);
+    expect(reconcileWatched).toHaveBeenCalledWith(listB, datesB);
   });
 
   it('keeps going and omits a list whose reconcile fails', async () => {

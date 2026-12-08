@@ -144,7 +144,9 @@ added, and pushes new films to Radarr tagged with the owning user's tag plus `le
 every sync a **reconcile** pass applies the *keeper-rule*: a film that's no longer on any enabled
 list (and that Filmstrip itself added, isn't pinned, and carries no other Radarr tags) is unmonitored
 and queued as a pending removal for a human to approve or keep — nothing is deleted automatically.
-Optional per-list toggles add watched-state filtering and Jellyfin collection mirroring.
+Optional per-list toggles add watched-state filtering and Jellyfin collection mirroring. A list's
+owner can also let other people **join** it: the list then checks everyone's watched history, so it
+downloads a film if any of them hasn't seen it and only removes one once all of them have.
 
 The full data model and design rationale live in **[DESIGN.md](./DESIGN.md)**; code layout and
 conventions are in **[CLAUDE.md](./CLAUDE.md)**.
@@ -248,6 +250,8 @@ global sync are admin-only. Errors are `{ "error": "message" }` with an appropri
 | `GET/POST /api/users`, `GET/PATCH/DELETE /api/users/:id` | Manage users |
 | `GET/POST /api/lists`, `GET/PATCH/DELETE /api/lists/:id` | Manage lists (type auto-detected) |
 | `POST /api/lists/:id/sync` | Sync one list now → returns the `SyncResult` |
+| `POST /api/lists/:id/members` | Join a list the owner marked `shareable` (admins: `{userId}` to add anyone) |
+| `DELETE /api/lists/:id/members/:userId` | Leave a list, or remove a member (owner/admin) |
 | `POST /api/sync` (`?due=true`) | Sync all enabled lists now (or only those due) |
 | `GET /api/deletions` (`?status=`) | The deletion-review queue (defaults to `pending`) |
 | `POST /api/deletions/:id/approve` \| `/keep` | Resolve a pending deletion |

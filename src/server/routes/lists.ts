@@ -4,7 +4,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../../db/client';
 import { detectListType } from '../../scraper';
 import { syncListById } from '../../scheduler';
-import { deleteList, handleListDisabled } from '../../reconcile';
+import { deleteList, handleListDisabled, handleMemberJoined, reconcileListWatched } from '../../reconcile';
 import { asyncHandler, parseBody, parseId, notFound, conflict, badRequest, HttpError } from '../http';
 import logger from '../../util/logger';
 
@@ -36,7 +36,17 @@ const overrideSchema = z.object({
   removeOnWatch: z.boolean(),
   makeCollection: z.boolean(),
   collectionNameOverride: z.string().nullable(),
+  shareable: z.boolean(),
 });
+
+// Joining a list: no body means "me". Only an admin may name someone else.
+const joinSchema = z.object({ userId: z.number().int().positive().optional() }).strict();
+
+// What every list read returns: the owner, plus who has joined (DESIGN.md §12).
+const LIST_READ_INCLUDE = {
+  user: true,
+  members: { include: { user: true }, orderBy: { createdAt: 'asc' } },
+} as const;
 
 const createSchema = overrideSchema
   .partial()
@@ -68,7 +78,7 @@ export function listsRouter(): Router {
   router.get(
     '/',
     asyncHandler(async (_req, res) => {
-      res.json(await prisma.list.findMany({ include: { user: true }, orderBy: { id: 'asc' } }));
+      res.json(await prisma.list.findMany({ include: LIST_READ_INCLUDE, orderBy: { id: 'asc' } }));
     })
   );
 
@@ -76,7 +86,7 @@ export function listsRouter(): Router {
     '/:id',
     asyncHandler(async (req, res) => {
       const id = parseId(req.params.id);
-      const list = await prisma.list.findUnique({ where: { id }, include: { user: true } });
+      const list = await prisma.list.findUnique({ where: { id }, include: LIST_READ_INCLUDE });
       if (!list) throw notFound(`List id=${id} not found.`);
       res.json(list);
     })
@@ -203,6 +213,89 @@ export function listsRouter(): Router {
         if (e instanceof Error && !(e instanceof HttpError)) throw badRequest(e.message);
         throw e;
       }
+    })
+  );
+
+  // Join a list as a member (DESIGN.md §12): from then on the list also consults this user's
+  // watched state. Anyone may join a list its owner has marked shareable; an admin may add anyone
+  // to any list. Joining can only make the list hold on to more: films this list had already queued
+  // for deletion review as "watched by everyone" come back out if the newcomer hasn't seen them.
+  router.post(
+    '/:id/members',
+    asyncHandler(async (req, res) => {
+      const id = parseId(req.params.id);
+      const session = req.session;
+      if (!session) throw new HttpError(401, 'Authentication required.');
+      const { userId: requested } = parseBody(joinSchema, req.body ?? {});
+      const userId = requested ?? session.userId;
+
+      const list = await prisma.list.findUnique({ where: { id } });
+      if (!list) throw notFound(`List id=${id} not found.`);
+      if (!session.isAdmin) {
+        if (userId !== session.userId) throw new HttpError(403, 'You can only join a list as yourself.');
+        if (!list.shareable) throw new HttpError(403, 'The owner has not opened this list to other members.');
+      }
+      if (userId === list.userId) throw badRequest('The owner of a list is already on it.');
+      const user = await prisma.user.findUnique({ where: { id: userId } });
+      if (!user) throw badRequest(`User id=${userId} does not exist.`);
+
+      let member;
+      try {
+        member = await prisma.listMember.create({
+          data: { listId: id, userId },
+          include: { user: true },
+        });
+      } catch (e) {
+        if (isUniqueViolation(e)) throw conflict(`${user.name} is already a member of this list.`);
+        throw e;
+      }
+
+      // Best-effort: the join itself already succeeded.
+      let deletionsCancelled = 0;
+      try {
+        deletionsCancelled = await handleMemberJoined(list, user.name);
+      } catch (e: any) {
+        logger.error(`Failed to re-check pending deletions after a join on list id=${id}: ${e?.message ?? e}`);
+      }
+
+      res.status(201).json({ ...member, deletionsCancelled });
+    })
+  );
+
+  // Leave a list (yourself), or remove a member (the list's owner, or an admin).
+  router.delete(
+    '/:id/members/:userId',
+    asyncHandler(async (req, res) => {
+      const id = parseId(req.params.id);
+      const userId = parseId(req.params.userId);
+      const session = req.session;
+      if (!session) throw new HttpError(401, 'Authentication required.');
+
+      const list = await prisma.list.findUnique({ where: { id }, include: { user: true } });
+      if (!list) throw notFound(`List id=${id} not found.`);
+      if (!session.isAdmin && session.userId !== userId && session.userId !== list.userId) {
+        throw new HttpError(403, 'You can only remove yourself from a list you do not own.');
+      }
+
+      try {
+        await prisma.listMember.delete({ where: { listId_userId: { listId: id, userId } } });
+      } catch (e) {
+        if (isNotFound(e)) throw notFound(`User id=${userId} is not a member of list id=${id}.`);
+        throw e;
+      }
+
+      // The person who left may have been the only one who hadn't watched something, so what
+      // "everyone has watched" means just changed -- re-check now rather than at the next sync.
+      // Best-effort: the leave itself already succeeded.
+      if (list.enabled && list.removeOnWatch) {
+        try {
+          await reconcileListWatched(list);
+        } catch (e: any) {
+          logger.error(`Failed to re-check watched state after a member left list id=${id}: ${e?.message ?? e}`);
+        }
+      }
+
+      res.status(204).end();
     })
   );
 

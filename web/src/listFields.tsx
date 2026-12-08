@@ -19,6 +19,7 @@ export interface ListSettingsForm {
   removeOnWatch: boolean;
   makeCollection: boolean;
   collectionNameOverride: string | null;
+  shareable: boolean;
 }
 
 /** Sensible blank starting point for the Add form (all overrides null => inherit Settings). */
@@ -38,6 +39,7 @@ export const EMPTY_LIST_SETTINGS: ListSettingsForm = {
   removeOnWatch: false,
   makeCollection: false,
   collectionNameOverride: null,
+  shareable: false,
 };
 
 /** One-line explanation of each setting, shown as muted help text under its control. */
@@ -56,9 +58,11 @@ const FIELD_HELP: Record<string, string> = {
   permanence:
     'Every film this list currently claims is pinned (kept) immediately and forever, not just when the list is deleted. Cannot be combined with unwatched only / remove on watch.',
   unwatchedOnly:
-    'Skip films the owner has already watched (Letterboxd + Jellyfin) when adding. Cannot be combined with permanence.',
+    'Skip films the owner has already watched (Letterboxd + Jellyfin) when adding. If other people have joined the list, a film is skipped only when every one of them has seen it too. Cannot be combined with permanence.',
   removeOnWatch:
-    'Queue a film for deletion review once the owner’s Letterboxd diary shows it watched after this list added it (unless another list still ordinarily wants it). Cannot be combined with permanence.',
+    'Queue a film for deletion review once the owner’s Letterboxd diary shows it watched after this list added it (unless another list still ordinarily wants it). If other people have joined the list, it also waits until every one of them has seen the film; a film they had already seen before joining doesn’t hold it. Cannot be combined with permanence.',
+  shareable:
+    'Let other people join this list. The list then checks their watched history as well as yours: it downloads a film if any of you hasn’t seen it, and only removes one after all of you have. Turning this off stops new joins but keeps current members.',
   makeCollection: 'Mirror this list into a Jellyfin collection (BoxSet) of its current films.',
 };
 
@@ -259,6 +263,7 @@ export function ListSettingsFields({
           onChange={(v) => set(v ? { removeOnWatch: true, permanence: false } : { removeOnWatch: false })}
         />
         <ToggleField label="Make collection" field="makeCollection" checked={form.makeCollection} onChange={(v) => set({ makeCollection: v })} />
+        <ToggleField label="Others can join" field="shareable" checked={form.shareable} onChange={(v) => set({ shareable: v })} />
       </div>
     </>
   );
@@ -313,6 +318,7 @@ export function settingsPayload(form: ListSettingsForm): ListSettingsForm {
     removeOnWatch: form.removeOnWatch,
     makeCollection: form.makeCollection,
     collectionNameOverride: emptyToNull(form.collectionNameOverride),
+    shareable: form.shareable,
   };
 }
 

@@ -47,6 +47,21 @@ export interface User {
   lastWatchedRefreshAt: string | null;
 }
 
+/** Another user who has joined a list they don't own; their watched state counts too. */
+export interface ListMember {
+  id: number;
+  listId: number;
+  userId: number;
+  createdAt: string;
+  user?: User;
+}
+
+/** What joining returns: the new membership, plus how many films it took back out of the
+ *  deletion-review queue because the newcomer hasn't watched them. */
+export interface JoinResult extends ListMember {
+  deletionsCancelled: number;
+}
+
 export interface List {
   id: number;
   userId: number;
@@ -67,8 +82,10 @@ export interface List {
   removeOnWatch: boolean;
   makeCollection: boolean;
   collectionNameOverride: string | null;
+  shareable: boolean;
   lastSyncedAt: string | null;
   user?: User;
+  members?: ListMember[];
 }
 
 // A Jellyfin account offered in the "add a user" picker. `linked` = a Filmstrip user already

@@ -1,5 +1,5 @@
 import { Fragment, FormEvent, useState } from 'react';
-import { get, post, patch, del, ApiError, List, User, Me, SyncResult, RadarrOptions } from '../api';
+import { get, post, patch, del, ApiError, List, User, Me, SyncResult, RadarrOptions, JoinResult } from '../api';
 import { useLoad } from '../useLoad';
 import { useAuth } from '../auth';
 import {
@@ -39,6 +39,50 @@ export default function Lists() {
     }
   }
 
+  const isMember = (l: List) => !!me && (l.members ?? []).some((m) => m.userId === me.user.id);
+  // You can join someone else's list once its owner has opened it (an admin can join any list).
+  const canJoin = (l: List) =>
+    !!me && l.userId !== me.user.id && !isMember(l) && (l.shareable || me.isAdmin);
+
+  /** Users an admin could still add to this list: everyone but its owner and current members. */
+  const addable = (l: List) =>
+    (users.data ?? []).filter((u) => u.id !== l.userId && !(l.members ?? []).some((m) => m.userId === u.id));
+
+  // No `user` = join as yourself; an admin passes someone else to add them.
+  async function join(l: List, user?: User) {
+    setNotice(null);
+    setError(null);
+    try {
+      const r = await post<JoinResult>(`/lists/${l.id}/members`, user ? { userId: user.id } : undefined);
+      const who = user ? `${user.name} was added to` : 'You joined';
+      const whose = user ? 'their' : 'your';
+      const rescued =
+        r.deletionsCancelled > 0
+          ? ` ${r.deletionsCancelled} film${r.deletionsCancelled === 1 ? '' : 's'} came back out of the deletion queue.`
+          : '';
+      setNotice(`${who} "${l.label}". It now checks ${whose} watched history as well.${rescued}`);
+      lists.reload();
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'Could not join the list.');
+    }
+  }
+
+  async function removeMember(l: List, userId: number, name: string) {
+    const self = me?.user.id === userId;
+    const question = self
+      ? `Leave "${l.label}"? Films it was holding only for you may be queued for deletion review.`
+      : `Remove ${name} from "${l.label}"? Films it was holding only for them may be queued for deletion review.`;
+    if (!confirm(question)) return;
+    setNotice(null);
+    setError(null);
+    try {
+      await del(`/lists/${l.id}/members/${userId}`);
+      lists.reload();
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'Could not remove the member.');
+    }
+  }
+
   async function remove(id: number) {
     if (!confirm('Delete this list? Films it added stay in Radarr until reconciled.')) return;
     try {
@@ -70,7 +114,7 @@ export default function Lists() {
               <tr>
                 <th>Label</th>
                 <th>Type</th>
-                <th>Owner</th>
+                <th>Owner / members</th>
                 <th>Enabled</th>
                 <th>Last synced</th>
                 <th></th>
@@ -87,11 +131,56 @@ export default function Lists() {
                       </div>
                     </td>
                     <td>{l.listType}</td>
-                    <td>{l.user?.name ?? l.userId}</td>
+                    <td>
+                      {l.user?.name ?? l.userId}
+                      {(l.members ?? []).map((m) => (
+                        <div key={m.id} className="muted" style={{ fontSize: 12 }}>
+                          + {m.user?.name ?? m.userId}
+                          {canManage(l) && me?.user.id !== m.userId && (
+                            <button
+                              className="link"
+                              style={{ marginLeft: 6, fontSize: 12 }}
+                              title={`Remove ${m.user?.name ?? 'this member'} from the list`}
+                              onClick={() => removeMember(l, m.userId, m.user?.name ?? 'this member')}
+                            >
+                              remove
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                      {me?.isAdmin && addable(l).length > 0 && (
+                        <select
+                          aria-label={`Add a member to ${l.label}`}
+                          value=""
+                          style={{ fontSize: 12, marginTop: 4, width: 'auto' }}
+                          onChange={(e) => {
+                            const u = addable(l).find((x) => x.id === Number(e.target.value));
+                            if (u) join(l, u);
+                          }}
+                        >
+                          <option value="">+ add member…</option>
+                          {addable(l).map((u) => (
+                            <option key={u.id} value={u.id}>
+                              {u.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </td>
                     <td>{l.enabled ? 'yes' : 'no'}</td>
                     <td className="muted">{l.lastSyncedAt ? new Date(l.lastSyncedAt).toLocaleString() : 'never'}</td>
                     <td>
                       <div className="actions">
+                        {canJoin(l) && (
+                          <button className="secondary" onClick={() => join(l)}>
+                            Join
+                          </button>
+                        )}
+                        {isMember(l) && (
+                          <button className="secondary" onClick={() => removeMember(l, me!.user.id, me!.user.name)}>
+                            Leave
+                          </button>
+                        )}
                         {canManage(l) && (
                           <button className="secondary" onClick={() => syncNow(l.id)}>
                             Sync

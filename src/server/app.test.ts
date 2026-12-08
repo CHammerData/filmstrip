@@ -5,6 +5,7 @@ const mockPrisma = {
   settings: { findUnique: jest.fn(), create: jest.fn(), update: jest.fn() },
   user: { findMany: jest.fn(), findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), delete: jest.fn() },
   list: { findMany: jest.fn(), findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), delete: jest.fn() },
+  listMember: { create: jest.fn(), delete: jest.fn() },
   movie: { findMany: jest.fn(), findUnique: jest.fn() },
   listMovie: { findMany: jest.fn() },
   movieEvent: { findMany: jest.fn() },
@@ -26,6 +27,8 @@ jest.mock('../reconcile', () => ({
   keepDeletion: jest.fn(),
   deleteList: jest.fn(),
   handleListDisabled: jest.fn(),
+  reconcileListWatched: jest.fn(),
+  handleMemberJoined: jest.fn(),
   dropKeepStatus: jest.fn(),
   convertToManaged: jest.fn(),
   getSoleOwnerUserId: jest.fn(),
@@ -47,6 +50,8 @@ import {
   keepDeletion,
   deleteList,
   handleListDisabled,
+  reconcileListWatched,
+  handleMemberJoined,
   dropKeepStatus,
   convertToManaged,
   getSoleOwnerUserId,
@@ -530,6 +535,155 @@ describe('lists', () => {
     const res = await request(app).post('/api/lists/3/sync').set('Cookie', USER);
     expect(res.status).toBe(403);
     expect(syncListById).not.toHaveBeenCalled();
+  });
+});
+
+// DESIGN.md §12. List 3 is owned by user 1 (the admin); USER is id=2; user 5 is a third person.
+describe('list members', () => {
+  const sam = { id: 2, name: 'Sam', tag: 'sam' };
+
+  it('GET returns each list with its members', async () => {
+    mockPrisma.list.findMany.mockResolvedValue([]);
+    await request(app).get('/api/lists').set('Cookie', USER);
+    expect(mockPrisma.list.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        include: { user: true, members: { include: { user: true }, orderBy: { createdAt: 'asc' } } },
+      })
+    );
+  });
+
+  it('PATCH lets the owner open a list to members', async () => {
+    mockPrisma.list.findUnique.mockResolvedValue({ id: 3, userId: 1, enabled: true });
+    mockPrisma.list.update.mockResolvedValue({ id: 3, userId: 1, enabled: true, shareable: true });
+    const res = await request(app).patch('/api/lists/3').set('Cookie', ADMIN).send({ shareable: true });
+    expect(res.status).toBe(200);
+    expect(mockPrisma.list.update).toHaveBeenCalledWith({ where: { id: 3 }, data: { shareable: true } });
+  });
+
+  it('lets a user join a shareable list as themselves', async () => {
+    const list = { id: 3, userId: 1, shareable: true };
+    mockPrisma.list.findUnique.mockResolvedValue(list);
+    mockPrisma.user.findUnique.mockResolvedValue(sam);
+    mockPrisma.listMember.create.mockResolvedValue({ id: 9, listId: 3, userId: 2, user: sam });
+    (handleMemberJoined as jest.Mock).mockResolvedValue(2);
+
+    const res = await request(app).post('/api/lists/3/members').set('Cookie', USER);
+
+    expect(res.status).toBe(201);
+    // Films the list had queued as "watched by everyone" are re-checked with the newcomer counted.
+    expect(handleMemberJoined).toHaveBeenCalledWith(list, 'Sam');
+    expect(res.body.deletionsCancelled).toBe(2);
+    expect(mockPrisma.listMember.create).toHaveBeenCalledWith({
+      data: { listId: 3, userId: 2 },
+      include: { user: true },
+    });
+  });
+
+  it('still reports the join as done when re-checking pending deletions fails', async () => {
+    mockPrisma.list.findUnique.mockResolvedValue({ id: 3, userId: 1, shareable: true });
+    mockPrisma.user.findUnique.mockResolvedValue(sam);
+    mockPrisma.listMember.create.mockResolvedValue({ id: 9, listId: 3, userId: 2, user: sam });
+    (handleMemberJoined as jest.Mock).mockRejectedValue(new Error('db locked'));
+
+    const res = await request(app).post('/api/lists/3/members').set('Cookie', USER);
+
+    expect(res.status).toBe(201);
+    expect(res.body.deletionsCancelled).toBe(0);
+  });
+
+  it('refuses a join when the owner has not opened the list', async () => {
+    mockPrisma.list.findUnique.mockResolvedValue({ id: 3, userId: 1, shareable: false });
+    const res = await request(app).post('/api/lists/3/members').set('Cookie', USER);
+    expect(res.status).toBe(403);
+    expect(mockPrisma.listMember.create).not.toHaveBeenCalled();
+  });
+
+  it('refuses a non-admin adding someone else, even to a shareable list', async () => {
+    mockPrisma.list.findUnique.mockResolvedValue({ id: 3, userId: 1, shareable: true });
+    const res = await request(app).post('/api/lists/3/members').set('Cookie', USER).send({ userId: 5 });
+    expect(res.status).toBe(403);
+    expect(mockPrisma.listMember.create).not.toHaveBeenCalled();
+  });
+
+  it('lets an admin add anyone, shareable or not', async () => {
+    mockPrisma.list.findUnique.mockResolvedValue({ id: 3, userId: 2, shareable: false });
+    mockPrisma.user.findUnique.mockResolvedValue({ id: 5, name: 'Pat', tag: 'pat' });
+    mockPrisma.listMember.create.mockResolvedValue({ id: 9, listId: 3, userId: 5 });
+
+    const res = await request(app).post('/api/lists/3/members').set('Cookie', ADMIN).send({ userId: 5 });
+
+    expect(res.status).toBe(201);
+    expect(mockPrisma.listMember.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { listId: 3, userId: 5 } })
+    );
+  });
+
+  it("refuses to add a list's own owner as a member", async () => {
+    mockPrisma.list.findUnique.mockResolvedValue({ id: 3, userId: 1, shareable: true });
+    const res = await request(app).post('/api/lists/3/members').set('Cookie', ADMIN);
+    expect(res.status).toBe(400);
+    expect(mockPrisma.listMember.create).not.toHaveBeenCalled();
+  });
+
+  it('answers 409 when the user is already a member', async () => {
+    mockPrisma.list.findUnique.mockResolvedValue({ id: 3, userId: 1, shareable: true });
+    mockPrisma.user.findUnique.mockResolvedValue(sam);
+    mockPrisma.listMember.create.mockRejectedValue(knownError('P2002'));
+    const res = await request(app).post('/api/lists/3/members').set('Cookie', USER);
+    expect(res.status).toBe(409);
+    expect(handleMemberJoined).not.toHaveBeenCalled();
+  });
+
+  it('lets a member leave, and re-checks watched state on an enabled removeOnWatch list', async () => {
+    const list = { id: 3, userId: 1, enabled: true, removeOnWatch: true };
+    mockPrisma.list.findUnique.mockResolvedValue(list);
+    mockPrisma.listMember.delete.mockResolvedValue({});
+
+    const res = await request(app).delete('/api/lists/3/members/2').set('Cookie', USER);
+
+    expect(res.status).toBe(204);
+    expect(mockPrisma.listMember.delete).toHaveBeenCalledWith({
+      where: { listId_userId: { listId: 3, userId: 2 } },
+    });
+    expect(reconcileListWatched).toHaveBeenCalledWith(list);
+  });
+
+  it('does not re-check watched state when the list is not removeOnWatch', async () => {
+    mockPrisma.list.findUnique.mockResolvedValue({ id: 3, userId: 1, enabled: true, removeOnWatch: false });
+    mockPrisma.listMember.delete.mockResolvedValue({});
+    const res = await request(app).delete('/api/lists/3/members/2').set('Cookie', USER);
+    expect(res.status).toBe(204);
+    expect(reconcileListWatched).not.toHaveBeenCalled();
+  });
+
+  it('still reports the leave as done when the re-check fails', async () => {
+    mockPrisma.list.findUnique.mockResolvedValue({ id: 3, userId: 1, enabled: true, removeOnWatch: true });
+    mockPrisma.listMember.delete.mockResolvedValue({});
+    (reconcileListWatched as jest.Mock).mockRejectedValue(new Error('radarr down'));
+    const res = await request(app).delete('/api/lists/3/members/2').set('Cookie', USER);
+    expect(res.status).toBe(204);
+  });
+
+  it("lets the list's owner remove a member", async () => {
+    mockPrisma.list.findUnique.mockResolvedValue({ id: 3, userId: 2, enabled: true, removeOnWatch: false });
+    mockPrisma.listMember.delete.mockResolvedValue({});
+    const res = await request(app).delete('/api/lists/3/members/5').set('Cookie', USER);
+    expect(res.status).toBe(204);
+  });
+
+  it('refuses a third party removing someone else', async () => {
+    mockPrisma.list.findUnique.mockResolvedValue({ id: 3, userId: 1, enabled: true, removeOnWatch: true });
+    const res = await request(app).delete('/api/lists/3/members/5').set('Cookie', USER);
+    expect(res.status).toBe(403);
+    expect(mockPrisma.listMember.delete).not.toHaveBeenCalled();
+  });
+
+  it('answers 404 when that user is not a member', async () => {
+    mockPrisma.list.findUnique.mockResolvedValue({ id: 3, userId: 1, enabled: true, removeOnWatch: true });
+    mockPrisma.listMember.delete.mockRejectedValue(knownError('P2025'));
+    const res = await request(app).delete('/api/lists/3/members/2').set('Cookie', USER);
+    expect(res.status).toBe(404);
+    expect(reconcileListWatched).not.toHaveBeenCalled();
   });
 });
 

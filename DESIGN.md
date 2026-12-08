@@ -291,6 +291,8 @@ refreshed independently of any list's own sync on `Settings.watchedRefreshInterv
 user regardless of how many lists they own. Only `letterboxd_diary` rows ever carry a real
 `watchedAt`; `letterboxd_aggregate` (the `/films/` page) and `jellyfin` rows are presence-only,
 since neither can distinguish "just watched" from "watched years ago."
+Both toggles below are described for a list with only its owner. Once other people have joined a
+list, "the owner has watched it" becomes "the owner and every member has watched it" — see §12.
 - `unwatchedOnly` — subtract the owner's watched set at scrape time (filters what's attempted; does
   not by itself mark anything for deletion). Still reads the live per-call
   `getOwnerWatchedTmdbIds` union (presence-only, no dates needed).
@@ -365,3 +367,69 @@ The initial build-out (multi-list core → normalized films/provenance → recon
 approval → Jellyfin integration → REST API → React GUI + auth → single-container Docker build) is
 complete. This doc owns the *what/how*; **[CLAUDE.md](./CLAUDE.md)** tracks current status,
 conventions, and the remaining follow-ups.
+
+## 12. Shared lists: members
+
+A list has one **owner** (`List.user`) and any number of **members** (`ListMember`, one row per
+other user who has joined). The owner alone controls the list's settings. A member changes only one
+thing: *whose watched state the list consults*.
+
+| Decision | Owner only | With members |
+| :-- | :-- | :-- |
+| `unwatchedOnly` (what to add) | skip a film the owner has seen | skip it only if the owner **and every member** has seen it |
+| `removeOnWatch` (what to drop) | drop once the owner diary-logs it after the list tracked it | drop once **anyone** on the list does so **and everyone** has seen it at some point |
+| Radarr tags on new adds | owner tag | owner tag + each member's tag |
+| Settings, sync, delete | owner or admin | unchanged — members cannot edit the list |
+| Jellyfin collection | one BoxSet | unchanged — BoxSets are server-wide |
+
+"Everyone must have seen it" is deliberately the only rule. It holds on to more than the
+owner-only behaviour in every case but one: a member's fresh watch can be the trigger for a film
+the owner had only seen earlier (see `removeOnWatch` below). An "anyone has watched it" mode (a
+shared movie-night list) is a plausible later per-list switch; it is not built.
+
+- **Who counts** — `getListWatcherIds` (`src/watched`): the owner, plus members whose `User` is
+  enabled. A disabled user's watched cache is never refreshed again, so counting them would freeze
+  the list. It queries the DB on every call rather than trusting a pre-loaded `list.members`, so a
+  caller that forgets an include cannot fall back to consulting the owner alone (the unsafe
+  direction).
+- **`removeOnWatch`** — a film is dropped when **(1)** at least one person on the list has
+  diary-logged it on or after the day the list started tracking it, and **(2)** everyone on the
+  list has seen it — at any time, by any source (diary, watched tick, Jellyfin). (1) is the
+  trigger: something new happened. (2) is the hold: nobody is left who hasn't seen it. In effect a
+  member is treated as though the list were `unwatchedOnly` for them — a film they had already
+  seen before joining *releases*, a film they haven't seen *holds*. For a list with no members
+  this is exactly the owner-only rule of §7.
+  Implementation: `getListDiaryWatchedDates(list)` returns, for films everyone has seen, the
+  *latest* diary date any of them logged. `reconcileWatched` (§7) is unchanged and unaware of
+  members — its existing "date must not predate `firstSeenAt`" test applied to the latest date is
+  condition (1). Consequences worth knowing: the trigger can be a *member's* fresh watch while the
+  owner's own watch is old or undated (so a film the owner listed to rewatch can be queued once a
+  member watches it — it still needs approval in the review queue); a film everyone has seen but
+  nobody has diary-logged since tracking is never dropped; and a member with no watched history
+  yet holds everything.
+- **`unwatchedOnly`** — `getListWatchedTmdbIds(list, settings)`: the owner's set exactly as before
+  (the live scrape, §7), intersected with each member's `WatchedFilm` cache (presence, any source).
+  Members are read from the cache because one more live profile scrape per member per sync is the
+  request pattern Letterboxd blocks. A member with an empty cache has seen "nothing", so nothing is
+  skipped.
+- **Joining** — `List.shareable` is the owner's per-list switch, off by default. Any user may join a
+  shareable list as themselves; an admin may add anyone to any list. Turning `shareable` back off
+  stops new joins and keeps existing members. Joining can only make the list hold on to more,
+  and that includes films already in the review queue: `handleMemberJoined` (`src/reconcile`)
+  re-runs the `removeOnWatch` test above with the newcomer counted, for every pending `watched`
+  request *this list* raised, and withdraws the ones that no longer pass — the films the newcomer
+  has never seen
+  (re-monitored in Radarr, back to `added`, a `deletion_queue_cancelled` event naming who joined).
+  Requests for films the newcomer has seen stay queued. Requests already approved are gone
+  — joining does not bring a deleted film back. Only this list's own requests are touched: if a
+  *different* `removeOnWatch` list also claims the film and all of its watchers have seen it, that
+  list queues it again at its next sync, since two `removeOnWatch` lists have never protected a
+  film from each other (`hasOrdinaryClaim`, §5).
+- **Leaving** — the member themselves, the list's owner, or an admin. Because the person who left
+  may have been the only one who hadn't watched something, an enabled `removeOnWatch` list is
+  re-checked immediately (`reconcileListWatched`) instead of at its next sync.
+- **Tags** — a member's tag is applied to films the list adds *after* they join. Films already in
+  Radarr are not retagged, and a member's tag is not removed when they leave.
+- **Unchanged on purpose** — the claim model (§5) is still per list, not per person; and the
+  deletion queue's non-admin scoping (`getSoleOwnerUserId`) still looks at list *owners* only, so a
+  member does not gain approve/keep rights over a shared list's films.

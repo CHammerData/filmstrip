@@ -1,10 +1,10 @@
 import prisma from '../db/client';
-import { resolveListConfig, ListWithUser } from '../db/config';
+import { resolveListConfig, ListWithUser, LIST_SYNC_INCLUDE } from '../db/config';
 import { fetchMoviesFromUrl, LetterboxdMovie } from '../scraper';
 import { createRadarrClient, upsertMovies } from '../api/radarr';
 import { createFilmCache } from '../films/cache';
 import { reconcileList, reconcileWatched, applyPermanenceClaims } from '../reconcile';
-import { getOwnerWatchedTmdbIds, getDiaryWatchedDates, refreshWatchedState } from '../watched';
+import { getListWatchedTmdbIds, getListDiaryWatchedDates, refreshWatchedState } from '../watched';
 import { syncCollection } from '../collections';
 import { transitionMovie, logMovieEvent } from '../movieState';
 import logger from '../util/logger';
@@ -49,11 +49,12 @@ export async function syncList(list: ListWithUser): Promise<SyncResult> {
     // still reads the live-scrape/Jellyfin union (presence only, no dates); removeOnWatch reads
     // the diary-date cache instead (it needs a real date to tell "just watched" from "watched
     // years ago" — DESIGN.md §7). A failure here degrades to "nothing watched" rather than
-    // failing the sync; it's supplementary to the core Radarr push.
+    // failing the sync; it's supplementary to the core Radarr push. Both are list-wide: a film
+    // counts as watched only when the owner and every member has watched it (DESIGN.md §12).
     let watchedTmdbIds = new Set<number>();
     if (config.unwatchedOnly) {
       try {
-        watchedTmdbIds = await getOwnerWatchedTmdbIds(list.user, settings);
+        watchedTmdbIds = await getListWatchedTmdbIds(list, settings);
       } catch (e: any) {
         logger.error(`Failed to resolve watched state for list id=${list.id}: ${e?.message ?? e}`);
       }
@@ -61,7 +62,7 @@ export async function syncList(list: ListWithUser): Promise<SyncResult> {
     let diaryWatchedDates = new Map<number, Date>();
     if (config.removeOnWatch) {
       try {
-        diaryWatchedDates = await getDiaryWatchedDates(list.user.id);
+        diaryWatchedDates = await getListDiaryWatchedDates(list);
       } catch (e: any) {
         logger.error(`Failed to resolve diary watch dates for list id=${list.id}: ${e?.message ?? e}`);
       }
@@ -180,7 +181,8 @@ export async function syncList(list: ListWithUser): Promise<SyncResult> {
         logger.error(`Reconcile failed for list id=${list.id}: ${e?.message ?? e}`);
       }
 
-      // removeOnWatch: queue review for anything still on this list the owner has now watched
+      // removeOnWatch: queue review for anything still on this list that the owner and every
+      // member has now watched
       // (diary-date-driven — see reconcileWatched).
       if (config.removeOnWatch) {
         try {
@@ -265,7 +267,7 @@ export async function syncList(list: ListWithUser): Promise<SyncResult> {
 
 /** Load an enabled list (with enabled owner) by id, or null. */
 async function loadSyncableList(listId: number): Promise<ListWithUser | null> {
-  const list = await prisma.list.findUnique({ where: { id: listId }, include: { user: true } });
+  const list = await prisma.list.findUnique({ where: { id: listId }, include: LIST_SYNC_INCLUDE });
   if (!list || !list.enabled || !list.user.enabled) return null;
   return list;
 }
@@ -283,7 +285,7 @@ export async function syncListById(listId: number): Promise<SyncResult> {
 async function loadEnabledLists(): Promise<ListWithUser[]> {
   return prisma.list.findMany({
     where: { enabled: true, user: { enabled: true } },
-    include: { user: true },
+    include: LIST_SYNC_INCLUDE,
   });
 }
 
@@ -333,8 +335,9 @@ export interface ForceReconcileWatchedResult {
 /**
  * Force one user's watched-state cache to refresh right now -- bypassing
  * Settings.watchedRefreshIntervalMin's due-check (see `isDue` in src/watched/index.ts) -- then
- * immediately reconcile every enabled removeOnWatch list they own against the now-current diary
- * dates. This is the "check watched now" action a human triggers (e.g. the Users page), so they
+ * immediately reconcile every enabled removeOnWatch list they own *or are a member of* against the
+ * now-current diary dates (each list's own combined view -- a member's fresh watch can be the one
+ * that completes "everyone has seen it", DESIGN.md §12). This is the "check watched now" action a human triggers (e.g. the Users page), so they
  * don't have to wait for the next scheduled refresh tick *and* that list's own next sync to
  * notice a watch. A refresh failure throws (the admin needs to see it); one list's reconcile
  * failing is logged and the rest still run, same as `syncList`'s own removeOnWatch step.
@@ -348,15 +351,18 @@ export async function forceReconcileWatched(userId: number): Promise<ForceReconc
   await refreshWatchedState(user, settings);
 
   const lists = await prisma.list.findMany({
-    where: { userId, enabled: true, removeOnWatch: true },
+    where: {
+      enabled: true,
+      removeOnWatch: true,
+      OR: [{ userId }, { members: { some: { userId } } }],
+    },
     include: { user: true },
   });
-  const diaryWatchedDates = await getDiaryWatchedDates(userId);
 
   const listsReconciled: number[] = [];
   for (const list of lists) {
     try {
-      await reconcileWatched(list, diaryWatchedDates);
+      await reconcileWatched(list, await getListDiaryWatchedDates(list));
       listsReconciled.push(list.id);
     } catch (e: any) {
       logger.error(`Force-reconcile-watched: failed for list id=${list.id}: ${e?.message ?? e}`);

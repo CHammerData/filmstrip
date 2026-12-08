@@ -66,6 +66,8 @@ model User {
   lastWatchedRefreshAt DateTime?
 
   lists        List[]
+  /// Lists owned by someone else that this user has joined (DESIGN.md §12).
+  memberships  ListMember[]
   sessions     Session[]
   watchedFilms WatchedFilm[]
 
@@ -140,8 +142,13 @@ model List {
   /// the existing collection in place instead (DESIGN.md §8).
   jellyfinCollectionId   String?
 
+  /// Owner's switch: may other users join this list as members (DESIGN.md §12)? Off by default.
+  /// Turning it back off stops new joins; it does not remove members who already joined.
+  shareable Boolean @default(false)
+
   lastSyncedAt DateTime?
 
+  members          ListMember[]
   syncRuns         SyncRun[]
   listMovies       ListMovie[]
   deletionRequests DeletionRequest[]
@@ -151,6 +158,24 @@ model List {
   updatedAt DateTime @updatedAt
 
   @@unique([userId, url])
+}
+
+/// Another user's interest in a List they don't own (DESIGN.md §12). The owner is `List.user` and
+/// never has a row here. A member changes nothing about the list's settings -- only whose watched
+/// state the list consults: `unwatchedOnly` skips a film only when the owner *and every member* has
+/// seen it, and `removeOnWatch` drops one only when all of them have diary-logged it. A member's
+/// Radarr tag is also added to films the list adds from then on.
+model ListMember {
+  id     Int  @id @default(autoincrement())
+  list   List @relation(fields: [listId], references: [id], onDelete: Cascade)
+  listId Int
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId Int
+
+  createdAt DateTime @default(now())
+
+  @@unique([listId, userId])
+  @@index([userId])
 }
 
 /// One row per sync attempt of a List. Powers the GUI history/health view.

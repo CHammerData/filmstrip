@@ -2,6 +2,7 @@ import { Settings, User } from '@prisma/client';
 
 const mockPrisma: any = {
   watchedFilm: { upsert: jest.fn(), findMany: jest.fn() },
+  listMember: { findMany: jest.fn() },
   user: { update: jest.fn(), findMany: jest.fn() },
   settings: { findUnique: jest.fn() },
 };
@@ -24,7 +25,15 @@ jest.mock('../util/logger', () => ({
   error: jest.fn(),
 }));
 
-import { getOwnerWatchedTmdbIds, refreshWatchedState, refreshDueUsers, getDiaryWatchedDates } from './index';
+import {
+  getOwnerWatchedTmdbIds,
+  refreshWatchedState,
+  refreshDueUsers,
+  getDiaryWatchedDates,
+  getListWatcherIds,
+  getListWatchedTmdbIds,
+  getListDiaryWatchedDates,
+} from './index';
 import { fetchMoviesFromUrl } from '../scraper';
 import { DiaryScraper } from '../scraper/diary';
 import { getWatchedTmdbIds } from '../api/jellyfin';
@@ -332,5 +341,143 @@ describe('refreshDueUsers', () => {
 
     await expect(refreshDueUsers()).resolves.toBeUndefined();
     expect(mockPrisma.user.update).toHaveBeenCalledTimes(2);
+  });
+});
+
+// DESIGN.md §12 -- a list consults its owner and every (enabled) member.
+describe('list members', () => {
+  const owner = makeUser({ id: 1, letterboxdUsername: 'chris' });
+  const list = { id: 10, userId: 1, user: owner };
+  const day = (d: string) => new Date(`${d}T00:00:00Z`);
+
+  /** WatchedFilm rows per user id; findMany answers from whichever user the query names. */
+  function mockWatchedFilms(byUser: Record<number, { tmdbId: number; watchedAt: Date | null; source: string }[]>) {
+    mockPrisma.watchedFilm.findMany.mockImplementation(async ({ where }: any) => {
+      const rows = byUser[where.userId] ?? [];
+      return where.source ? rows.filter((r) => r.source === where.source && r.watchedAt) : rows;
+    });
+  }
+  const diary = (tmdbId: number, d: string) => ({ tmdbId, watchedAt: day(d), source: 'letterboxd_diary' });
+  const seen = (tmdbId: number) => ({ tmdbId, watchedAt: null, source: 'jellyfin' });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockPrisma.listMember.findMany.mockResolvedValue([]);
+    (fetchMoviesFromUrl as jest.Mock).mockResolvedValue([]);
+  });
+
+  describe('getListWatcherIds', () => {
+    it('is just the owner when nobody has joined', async () => {
+      expect(await getListWatcherIds(list)).toEqual([1]);
+    });
+
+    it('is the owner followed by each member, and only asks for members whose user is enabled', async () => {
+      mockPrisma.listMember.findMany.mockResolvedValue([{ userId: 2 }, { userId: 3 }]);
+
+      expect(await getListWatcherIds(list)).toEqual([1, 2, 3]);
+      expect(mockPrisma.listMember.findMany).toHaveBeenCalledWith({
+        where: { listId: 10, user: { enabled: true } },
+        select: { userId: true },
+      });
+    });
+  });
+
+  describe('getListDiaryWatchedDates (removeOnWatch)', () => {
+    it("is the owner's own diary map when nobody has joined", async () => {
+      mockWatchedFilms({ 1: [diary(100, '2026-03-01'), diary(200, '2026-03-02')] });
+
+      expect(await getListDiaryWatchedDates(list)).toEqual(
+        new Map([
+          [100, day('2026-03-01')],
+          [200, day('2026-03-02')],
+        ])
+      );
+    });
+
+    it('holds a film a member has not seen at all', async () => {
+      mockPrisma.listMember.findMany.mockResolvedValue([{ userId: 2 }]);
+      mockWatchedFilms({
+        1: [diary(100, '2026-03-01'), diary(200, '2026-03-02')],
+        2: [diary(100, '2026-03-05')], // has not seen 200
+      });
+
+      const dates = await getListDiaryWatchedDates(list);
+
+      expect([...dates.keys()]).toEqual([100]);
+    });
+
+    it("releases a film a member saw long before -- the owner's fresh date is the one reported", async () => {
+      mockPrisma.listMember.findMany.mockResolvedValue([{ userId: 2 }]);
+      mockWatchedFilms({ 1: [diary(100, '2026-03-10')], 2: [diary(100, '2019-06-01')] });
+
+      expect(await getListDiaryWatchedDates(list)).toEqual(new Map([[100, day('2026-03-10')]]));
+    });
+
+    it("releases a film a member has only an undated watch for (Jellyfin / watched tick)", async () => {
+      mockPrisma.listMember.findMany.mockResolvedValue([{ userId: 2 }]);
+      mockWatchedFilms({ 1: [diary(100, '2026-03-10')], 2: [seen(100)] });
+
+      expect(await getListDiaryWatchedDates(list)).toEqual(new Map([[100, day('2026-03-10')]]));
+    });
+
+    it("lets a member's fresh diary watch be the trigger when the owner's own watch is undated", async () => {
+      mockPrisma.listMember.findMany.mockResolvedValue([{ userId: 2 }]);
+      mockWatchedFilms({ 1: [seen(100)], 2: [diary(100, '2026-03-12')] });
+
+      expect(await getListDiaryWatchedDates(list)).toEqual(new Map([[100, day('2026-03-12')]]));
+    });
+
+    it('reports the latest date when several of them have diary-logged it', async () => {
+      mockPrisma.listMember.findMany.mockResolvedValue([{ userId: 2 }, { userId: 3 }]);
+      mockWatchedFilms({
+        1: [diary(100, '2026-03-10')],
+        2: [diary(100, '2025-01-01')],
+        3: [diary(100, '2026-03-20')],
+      });
+
+      expect(await getListDiaryWatchedDates(list)).toEqual(new Map([[100, day('2026-03-20')]]));
+    });
+
+    it('has nothing to report when everyone has seen a film but nobody diary-logged it', async () => {
+      mockPrisma.listMember.findMany.mockResolvedValue([{ userId: 2 }]);
+      mockWatchedFilms({ 1: [seen(100)], 2: [seen(100)] });
+
+      expect((await getListDiaryWatchedDates(list)).size).toBe(0);
+    });
+
+    it('holds everything while a member has no watched history at all', async () => {
+      mockPrisma.listMember.findMany.mockResolvedValue([{ userId: 2 }]);
+      mockWatchedFilms({ 1: [diary(100, '2026-03-01')] });
+
+      expect((await getListDiaryWatchedDates(list)).size).toBe(0);
+    });
+  });
+
+  describe('getListWatchedTmdbIds (unwatchedOnly)', () => {
+    const settings = makeSettings();
+    const scraped = (ids: number[]) => ids.map((id) => ({ id, name: `Film ${id}`, slug: `/film/${id}/`, tmdbId: String(id) }));
+
+    it("is the owner's own watched set when nobody has joined", async () => {
+      (fetchMoviesFromUrl as jest.Mock).mockResolvedValue(scraped([100, 200]));
+
+      expect(await getListWatchedTmdbIds(list, settings)).toEqual(new Set([100, 200]));
+      expect(mockPrisma.watchedFilm.findMany).not.toHaveBeenCalled();
+    });
+
+    it('keeps only films every member has also seen, by any source', async () => {
+      mockPrisma.listMember.findMany.mockResolvedValue([{ userId: 2 }]);
+      (fetchMoviesFromUrl as jest.Mock).mockResolvedValue(scraped([100, 200, 300]));
+      mockWatchedFilms({ 2: [seen(100), diary(300, '2026-01-01')] });
+
+      expect(await getListWatchedTmdbIds(list, settings)).toEqual(new Set([100, 300]));
+    });
+
+    it('skips nothing when a member has no watched history yet', async () => {
+      mockPrisma.listMember.findMany.mockResolvedValue([{ userId: 2 }]);
+      (fetchMoviesFromUrl as jest.Mock).mockResolvedValue(scraped([100, 200]));
+      mockWatchedFilms({});
+
+      expect((await getListWatchedTmdbIds(list, settings)).size).toBe(0);
+    });
   });
 });

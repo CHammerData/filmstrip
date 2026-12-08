@@ -44,7 +44,7 @@ jest.mock('../util/logger', () => ({
 }));
 jest.mock('../watched', () => ({
   __esModule: true,
-  getDiaryWatchedDates: jest.fn(),
+  getListDiaryWatchedDates: jest.fn(),
 }));
 
 import {
@@ -58,10 +58,11 @@ import {
   dropKeepStatus,
   convertToManaged,
   getSoleOwnerUserId,
+  handleMemberJoined,
 } from './index';
 import { getMovieById, getMovieByTmdbId, getAllTags, setMonitored, deleteMovie } from '../api/radarr';
 import { deleteCollection } from '../api/jellyfin';
-import { getDiaryWatchedDates } from '../watched';
+import { getListDiaryWatchedDates } from '../watched';
 import { ListWithUser } from '../db/config';
 
 const now = new Date('2026-01-01T00:00:00Z');
@@ -118,6 +119,7 @@ function makeList(overrides: Partial<List> = {}): ListWithUser {
     removeOnWatch: false,
     makeCollection: false,
     collectionNameOverride: null,
+    shareable: false,
     jellyfinCollectionId: null,
     lastSyncedAt: null,
     createdAt: now,
@@ -502,7 +504,7 @@ describe('reconcileWatched', () => {
         movieId: 1,
         type: 'watch_dropped',
         listId: 10,
-        detail: 'owner watched this film; list "Chris\'s watchlist" (removeOnWatch) drops its claim',
+        detail: 'watched by everyone on list "Chris\'s watchlist" (removeOnWatch); the list drops its claim',
       },
     });
     expect(setMonitored).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: 500 }), false);
@@ -608,7 +610,7 @@ describe('reconcileWatched', () => {
         movieId: 1,
         type: 'watch_dropped',
         listId: 10,
-        detail: 'owner watched this film; list "Chris\'s watchlist" (removeOnWatch) drops its claim',
+        detail: 'watched by everyone on list "Chris\'s watchlist" (removeOnWatch); the list drops its claim',
       },
     });
   });
@@ -1037,7 +1039,7 @@ describe('convertToManaged', () => {
     (getMovieById as jest.Mock).mockResolvedValue({ id: 500, title: 'A Movie', tags: [] });
     (getAllTags as jest.Mock).mockResolvedValue([{ id: 1, label: 'chris' }]);
     (setMonitored as jest.Mock).mockResolvedValue(undefined);
-    (getDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map());
+    (getListDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map());
   });
 
   it('throws if the movie does not exist', async () => {
@@ -1077,7 +1079,7 @@ describe('convertToManaged', () => {
 
     const result = await convertToManaged(1);
 
-    expect(getDiaryWatchedDates).not.toHaveBeenCalled();
+    expect(getListDiaryWatchedDates).not.toHaveBeenCalled();
     expect(mockPrisma.deletionRequest.create).not.toHaveBeenCalled();
     expect(result).toEqual({ queued: false });
   });
@@ -1102,11 +1104,11 @@ describe('convertToManaged', () => {
     mockPrisma.listMovie.findMany
       .mockResolvedValueOnce([{ list: makeList({ removeOnWatch: true }) }]) // convertToManaged's own query
       .mockResolvedValueOnce([{ movieId: 1, firstSeenAt: before, movie: { tmdbId: 100, state: 'added' } }]); // reconcileWatched's own query
-    (getDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map([[100, after]]));
+    (getListDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map([[100, after]]));
 
     const result = await convertToManaged(1);
 
-    expect(getDiaryWatchedDates).toHaveBeenCalledWith(1);
+    expect(getListDiaryWatchedDates).toHaveBeenCalledWith(expect.objectContaining({ id: 10, userId: 1 }));
     expect(mockPrisma.deletionRequest.create).toHaveBeenCalledWith({
       data: { movieId: 1, reason: 'watched', triggeredByListId: 10, status: 'pending' },
     });
@@ -1119,11 +1121,100 @@ describe('convertToManaged', () => {
     mockPrisma.listMovie.findMany
       .mockResolvedValueOnce([{ list: makeList({ removeOnWatch: true }) }])
       .mockResolvedValueOnce([{ movieId: 1, firstSeenAt: after, movie: { tmdbId: 100, state: 'added' } }]);
-    (getDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map([[100, before]])); // watch predates the claim
+    (getListDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map([[100, before]])); // watch predates the claim
 
     const result = await convertToManaged(1);
 
     expect(mockPrisma.deletionRequest.create).not.toHaveBeenCalled();
     expect(result).toEqual({ queued: false });
+  });
+});
+
+// DESIGN.md §12 -- joining can only rescue films, never queue them.
+describe('handleMemberJoined', () => {
+  const list = makeList({ removeOnWatch: true });
+  const firstSeenAt = new Date('2026-03-01T15:00:00Z');
+  const pendingFor = (...movies: { id: number; movieId: number; tmdbId: number }[]) =>
+    movies.map((m) => ({ id: m.id, movieId: m.movieId, movie: { tmdbId: m.tmdbId } }));
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockPrisma.settings.findUnique.mockResolvedValue(makeSettings());
+    mockPrisma.movie.findUnique.mockResolvedValue(makeMovie({ state: 'deletion_queued' }));
+    mockPrisma.listMovie.findMany.mockResolvedValue([
+      { movieId: 1, firstSeenAt },
+      { movieId: 2, firstSeenAt },
+    ]);
+    (getMovieById as jest.Mock).mockResolvedValue({ id: 500 });
+  });
+
+  it("withdraws this list's watched request for a film the newcomer has not logged, and re-monitors it", async () => {
+    mockPrisma.deletionRequest.findMany.mockResolvedValue(pendingFor({ id: 9, movieId: 1, tmdbId: 100 }));
+    (getListDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map()); // no longer watched by all
+
+    const cancelled = await handleMemberJoined(list, 'Sam');
+
+    expect(cancelled).toBe(1);
+    expect(mockPrisma.deletionRequest.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { status: 'pending', reason: 'watched', triggeredByListId: 10 } })
+    );
+    expect(setMonitored).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: 500 }), true);
+    expect(mockPrisma.deletionRequest.deleteMany).toHaveBeenCalledWith({ where: { id: { in: [9] } } });
+    expect(mockPrisma.movie.update).toHaveBeenCalledWith({ where: { id: 1 }, data: { state: 'added' } });
+    expect(mockPrisma.movieEvent.create).toHaveBeenCalledWith({
+      data: {
+        movieId: 1,
+        type: 'deletion_queue_cancelled',
+        detail: 'Sam joined list "Chris\'s watchlist" and has not watched this film',
+      },
+    });
+  });
+
+  it('leaves a request alone when the newcomer has seen the film too', async () => {
+    mockPrisma.deletionRequest.findMany.mockResolvedValue(pendingFor({ id: 9, movieId: 1, tmdbId: 100 }));
+    (getListDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map([[100, new Date('2026-03-01T00:00:00Z')]]));
+
+    expect(await handleMemberJoined(list, 'Sam')).toBe(0);
+    expect(mockPrisma.deletionRequest.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it('withdraws a request when nobody has a dated watch since the list tracked the film', async () => {
+    mockPrisma.deletionRequest.findMany.mockResolvedValue(pendingFor({ id: 9, movieId: 1, tmdbId: 100 }));
+    (getListDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map([[100, new Date('2025-06-01T00:00:00Z')]]));
+
+    expect(await handleMemberJoined(list, 'Sam')).toBe(1);
+  });
+
+  it('judges each film separately', async () => {
+    mockPrisma.deletionRequest.findMany.mockResolvedValue(
+      pendingFor({ id: 9, movieId: 1, tmdbId: 100 }, { id: 10, movieId: 2, tmdbId: 200 })
+    );
+    (getListDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map([[200, new Date('2026-03-05T00:00:00Z')]]));
+
+    expect(await handleMemberJoined(list, 'Sam')).toBe(1);
+    expect(mockPrisma.deletionRequest.deleteMany).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.deletionRequest.deleteMany).toHaveBeenCalledWith({ where: { id: { in: [9] } } });
+  });
+
+  it('does nothing for a list that is not removeOnWatch, or is disabled', async () => {
+    expect(await handleMemberJoined(makeList({ removeOnWatch: false }), 'Sam')).toBe(0);
+    expect(await handleMemberJoined(makeList({ removeOnWatch: true, enabled: false }), 'Sam')).toBe(0);
+    expect(mockPrisma.deletionRequest.findMany).not.toHaveBeenCalled();
+  });
+
+  it('does not look up watch dates when the list has nothing pending', async () => {
+    mockPrisma.deletionRequest.findMany.mockResolvedValue([]);
+
+    expect(await handleMemberJoined(list, 'Sam')).toBe(0);
+    expect(getListDiaryWatchedDates).not.toHaveBeenCalled();
+  });
+
+  it('still withdraws the request when Radarr cannot be reached to re-monitor', async () => {
+    mockPrisma.deletionRequest.findMany.mockResolvedValue(pendingFor({ id: 9, movieId: 1, tmdbId: 100 }));
+    (getListDiaryWatchedDates as jest.Mock).mockResolvedValue(new Map());
+    (getMovieById as jest.Mock).mockRejectedValue(new Error('radarr down'));
+
+    expect(await handleMemberJoined(list, 'Sam')).toBe(1);
+    expect(mockPrisma.deletionRequest.deleteMany).toHaveBeenCalledWith({ where: { id: { in: [9] } } });
   });
 });
